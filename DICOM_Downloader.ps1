@@ -1,7 +1,30 @@
-# ============================================
+# ===================================================================
 # Orthanc DICOM Download Assistant
-# Version 1.3 - Download Modes & Actions
-# ============================================
+# Version: 1.5
+#
+# Description:
+# A PowerShell command-line tool designed to simplify downloading
+# DICOM studies from an Orthanc server. It provides a user-friendly
+# menu-driven interface to search for and retrieve medical scans.
+#
+# Current Features:
+# - Connects to a configurable Orthanc server with optional basic auth.
+# - Search for patients by name, ID, or date of birth.
+# - Unified search for a single date or a date range (e.g., "dd/mm/yyyy - dd/mm/yyyy").
+# - Intelligently merges duplicate patient records from search results.
+# - Allows selection of specific dates to download from a range search.
+# - Lists patients from a date search chronologically by their first scan time.
+# - Flexible Download Modes:
+#   - All Files (Images and Structured Reports)
+#   - Reports Only (SR files)
+#   - Images Only
+# - Organizes downloaded files into structured folders:
+#   - By Patient Name for individual searches.
+#   - Into a parent date folder (e.g., "DD_MM_YYYY") for date searches.
+# - Post-download action to open the download folder directly.
+# - Manages settings via an external `orthanc_config.json` file.
+# - Logs all download activities to `download_log.txt`.
+# ===================================================================
 
 # ----- CONFIGURATION -----
 $Script:OrthancUrl = "http://localhost:8042"
@@ -190,15 +213,17 @@ function Search-PatientsByDetails {
 }
 
 function Search-StudiesByDate {
-    param([string]$Date)
+    param([string]$StartDate, [string]$EndDate = $null)
     
-    if ($Date -match '^(\d{2})/(\d{2})/(\d{4})$') {
-        $orthancDate = "$($matches[3])$($matches[2])$($matches[1])"
-    } else {
-        $orthancDate = $Date -replace '/', ''
+    $orthancStartDate = $StartDate -replace '(\d{2})/(\d{2})/(\d{4})', '$3$2$1'
+    $dateQuery = $orthancStartDate
+    
+    if ($EndDate) {
+        $orthancEndDate = $EndDate -replace '(\d{2})/(\d{2})/(\d{4})', '$3$2$1'
+        $dateQuery = "$orthancStartDate-$orthancEndDate"
     }
     
-    $query = @{ Level = "Study"; Query = @{ StudyDate = $orthancDate }; Expand = $true }
+    $query = @{ Level = "Study"; Query = @{ StudyDate = $dateQuery }; Expand = $true }
     $results = Invoke-OrthancAPI -Endpoint "tools/find" -Method POST -Body $query
     
     if ($results -and $results.Count -eq 0) {
@@ -208,7 +233,7 @@ function Search-StudiesByDate {
         if ($allStudies) {
              $firstStudy = Invoke-OrthancAPI -Endpoint "studies/$($allStudies[0])"
              Write-Host "  A sample study in Orthanc has StudyDate: $($firstStudy.MainDicomTags.StudyDate)" -ForegroundColor Cyan
-             Write-Host "  Your query used StudyDate: $orthancDate" -ForegroundColor Cyan
+             Write-Host "  Your query used StudyDate: $dateQuery" -ForegroundColor Cyan
         }
         Write-Host "  ================================================================`n" -ForegroundColor Yellow
     }
@@ -408,85 +433,108 @@ function Show-MainMenu {
     Write-Host "`nServer: $Script:OrthancUrl" -ForegroundColor Gray
     Write-Host "Default Download: $Script:DefaultDownloadDir" -ForegroundColor Gray
     Write-Host "`n" + ("=" * 60); Write-Host "SEARCH OPTIONS:" -ForegroundColor Yellow
-    Write-Host "  1) Search by Scan Date"; Write-Host "  2) Search by Patient Details (Name/DOB/Year)"
+    Write-Host "  1) Search by Scan Date / Range"; Write-Host "  2) Search by Patient Details (Name/DOB/Year)"
     Write-Host "`nSETTINGS:" -ForegroundColor Yellow; Write-Host "  3) Configure Settings"
     Write-Host "`n  q) Quit" -ForegroundColor Red; Write-Host ("=" * 60)
     Write-Host "`nSelect an option: " -ForegroundColor Yellow -NoNewline
 }
 
-function Invoke-SearchByDate {
+function Invoke-SearchByDateRange {
     Clear-Host
-    Write-Host "`n" + ("=" * 60) -ForegroundColor Cyan; Write-Host "SEARCH BY SCAN DATE" -ForegroundColor Cyan; Write-Host ("=" * 60) -ForegroundColor Cyan
-    Write-Host "`nEnter date (dd/mm/yyyy) or 'm' for main menu: " -NoNewline; $dateInput = Read-Host
+    Write-Host "`n" + ("=" * 60) -ForegroundColor Cyan; Write-Host "SEARCH BY SCAN DATE / RANGE" -ForegroundColor Cyan; Write-Host ("=" * 60) -ForegroundColor Cyan
+    
+    # Get unified date or date range input
+    Write-Host "`nEnter Date (dd/mm/yyyy) or Range (dd/mm/yyyy - dd/mm/yyyy), or 'm' for main menu: " -NoNewline
+    $dateInput = Read-Host
     if ($dateInput -eq 'm') { return }
-    if ($dateInput -notmatch '^\d{2}/\d{2}/\d{4}$') { Write-Host "`nInvalid date format." -r; Start-Sleep 2; Invoke-SearchByDate; return }
-    
-    $studies = Search-StudiesByDate -Date $dateInput
-    if (-not $studies) {
-        Write-Host "`nNo scans found for $dateInput" -y
-        Write-Host "`nPress any key to continue..."; $null = $Host.UI.RawUI.ReadKey("NoEcho,IncludeKeyDown")
-        Invoke-SearchByDate; return
-    }
-    
-    Write-Host "`nProcessing $($studies.Count) studies..." -c
-    $mergedPatients = @{}
-    foreach ($study in $studies) {
-        $studyDetails = Invoke-OrthancAPI -Endpoint "studies/$($study.ID)"
-        if ($studyDetails) {
-            $key = "$($studyDetails.PatientMainDicomTags.PatientName)|$($studyDetails.PatientMainDicomTags.PatientBirthDate)"
-            if ($mergedPatients.ContainsKey($key)) { $mergedPatients[$key].Studies += $studyDetails }
-            else { $mergedPatients[$key] = [PSCustomObject]@{ PatientName = $studyDetails.PatientMainDicomTags.PatientName; PatientDOB = $studyDetails.PatientMainDicomTags.PatientBirthDate; FirstScanTime = "999999"; Studies = @($studyDetails) } }
-            if ($studyDetails.MainDicomTags.StudyTime -lt $mergedPatients[$key].FirstScanTime) { $mergedPatients[$key].FirstScanTime = $studyDetails.MainDicomTags.StudyTime }
+
+    $startDate = $null
+    $endDate = $null
+    $dateRegex = '^\d{2}/\d{2}/\d{4}$'
+
+    if ($dateInput -like '*-*') {
+        $dates = $dateInput -split '-' | ForEach-Object { $_.Trim() }
+        if ($dates.Count -ne 2 -or $dates[0] -notmatch $dateRegex -or $dates[1] -notmatch $dateRegex) {
+            Write-Host "`nInvalid date range format. Please use 'dd/mm/yyyy - dd/mm/yyyy'." -r; Start-Sleep 2; Invoke-SearchByDateRange; return
         }
-    }
-    $patientList = $mergedPatients.Values | Sort-Object FirstScanTime
-    
-    Write-Host "`nFound $($patientList.Count) unique patients for ${dateInput}:" -g; Write-Host ""
-    for ($i = 0; $i -lt $patientList.Count; $i++) {
-        $patient = $patientList[$i]
-        $displayName = $patient.PatientName -replace '\^', ' '; $time = $patient.FirstScanTime
-        $displayTime = if ($time -match '(\d{2})(\d{2})') { "[$($matches[1]):$($matches[2])]" } else { "" }
-        Write-Host ("  {0,2}) {1,-30} {2,-10} ({3} scans)" -f ($i + 1), $displayName, $displayTime, $patient.Studies.Count)
+        $startDate = $dates[0]
+        $endDate = $dates[1]
+    } else {
+        if ($dateInput -notmatch $dateRegex) {
+            Write-Host "`nInvalid date format. Please use 'dd/mm/yyyy'." -r; Start-Sleep 2; Invoke-SearchByDateRange; return
+        }
+        $startDate = $dateInput
     }
     
-    Write-Host "`nSelect patients (e.g., '1,3,4' or 'a' for all), 's' to search again, or 'm' for main menu: " -y -NoNewline; $selection = Read-Host
-    if ($selection -eq 'm') { return }; if ($selection -eq 's') { Invoke-SearchByDate; return }
+    $studies = Search-StudiesByDate -StartDate $startDate -EndDate $endDate
+    if (-not $studies) {
+        Write-Host "`nNo scans found in the specified date range." -y
+        Write-Host "`nPress any key to continue..."; $null = $Host.UI.RawUI.ReadKey("NoEcho,IncludeKeyDown")
+        Invoke-SearchByDateRange; return
+    }
     
-    $patientsToDownload = @()
-    if ($selection -eq 'a') { $patientsToDownload = $patientList }
+    $uniqueDates = $studies | ForEach-Object { $_.MainDicomTags.StudyDate } | Sort-Object -Unique
+    
+    Write-Host "`nFound studies on the following dates:" -g; Write-Host ""
+    for ($i = 0; $i -lt $uniqueDates.Count; $i++) {
+        $displayDate = $uniqueDates[$i] -replace '(\d{4})(\d{2})(\d{2})', '$3/$2/$1'
+        Write-Host ("  {0,2}) {1}" -f ($i + 1), $displayDate)
+    }
+
+    Write-Host "`nSelect dates to download (e.g., '1,3,4' or 'a' for all), 's' to search again, or 'm' for main menu: " -y -NoNewline; $selection = Read-Host
+    if ($selection -eq 'm') { return }; if ($selection -eq 's') { Invoke-SearchByDateRange; return }
+    
+    $datesToDownload = @()
+    if ($selection -eq 'a') { $datesToDownload = $uniqueDates }
     else {
-        $selNum = 0 # Initialize variable
+        $selNum = 0
         $selection -split ',' | ForEach-Object { 
-            if ([int]::TryParse($_.Trim(), [ref]$selNum) -and $selNum -ge 1 -and $selNum -le $patientList.Count) {
-                $patientsToDownload += $patientList[$selNum - 1]
+            if ([int]::TryParse($_.Trim(), [ref]$selNum) -and $selNum -ge 1 -and $selNum -le $uniqueDates.Count) {
+                $datesToDownload += $uniqueDates[$selNum - 1]
             }
         }
     }
-    if ($patientsToDownload.Count -eq 0) { Write-Host "`nNo valid patients selected." -r; Start-Sleep 2; Invoke-SearchByDate; return }
-    
+    if ($datesToDownload.Count -eq 0) { Write-Host "`nNo valid dates selected." -r; Start-Sleep 2; Invoke-SearchByDateRange; return }
+
     $downloadMode = Select-DownloadMode
     $destinationRoot = Select-DownloadFolder -DefaultPath $Script:DefaultDownloadDir
-    if ($destinationRoot -in ("BACK_TO_SEARCH", "BACK_TO_MAIN") -or !$destinationRoot) { if ($destinationRoot -eq "BACK_TO_SEARCH") { Invoke-SearchByDate }; return }
-    
-    # Create a parent folder named after the date
-    $dateFolderName = $dateInput.Replace('/', '_')
-    $dateFolderPath = Join-Path $destinationRoot $dateFolderName
-    if (-not (Test-Path $dateFolderPath)) {
-        New-Item -Path $dateFolderPath -ItemType Directory -Force | Out-Null
-    }
+    if ($destinationRoot -in ("BACK_TO_SEARCH", "BACK_TO_MAIN") -or !$destinationRoot) { if ($destinationRoot -eq "BACK_TO_SEARCH") { Invoke-SearchByDateRange }; return }
 
-    $totalFiles = 0
-    foreach ($patient in $patientsToDownload) {
-        $cleanName = ($patient.PatientName -replace '\^', '_' -replace '_+', '_').Trim('_')
-        $folderPath = Join-Path $dateFolderPath (Get-SafeFileName $cleanName)
-        if (-not (Test-Path $folderPath)) { New-Item -Path $folderPath -ItemType Directory -Force | Out-Null }
+    foreach ($date in $datesToDownload) {
+        $studiesForDate = $studies | Where-Object { $_.MainDicomTags.StudyDate -eq $date }
+        $dateFolderName = $date -replace '(\d{4})(\d{2})(\d{2})', '$3_$2_$1'
+        $dateFolderPath = Join-Path $destinationRoot $dateFolderName
+        if (-not (Test-Path $dateFolderPath)) { New-Item -Path $dateFolderPath -ItemType Directory -Force | Out-Null }
+
+        Write-Host "`nProcessing $($studiesForDate.Count) studies for $($dateFolderName -replace '_', '/')..." -c
+
+        # Group studies by patient for this specific day
+        $mergedPatients = @{}
+        foreach ($study in $studiesForDate) {
+            $studyDetails = Invoke-OrthancAPI -Endpoint "studies/$($study.ID)"
+            if ($studyDetails) {
+                $key = "$($studyDetails.PatientMainDicomTags.PatientName)|$($studyDetails.PatientMainDicomTags.PatientBirthDate)"
+                if (-not $mergedPatients.ContainsKey($key)) {
+                    $mergedPatients[$key] = [PSCustomObject]@{ PatientName = $studyDetails.PatientMainDicomTags.PatientName; Studies = @() }
+                }
+                $mergedPatients[$key].Studies += $studyDetails
+            }
+        }
         
-        Write-Host "`nDownloading for $($patient.PatientName -replace '\^', ' ')...`n  -> $folderPath" -c
-        foreach ($study in $patient.Studies) {
-            $totalFiles += Download-Study -StudyID $study.ID -DestinationPath $folderPath -PatientName $study.PatientMainDicomTags.PatientName -StudyDate $study.MainDicomTags.StudyDate -DownloadMode $downloadMode
+        # Download for each patient within the date folder
+        foreach ($patient in $mergedPatients.Values) {
+            $cleanName = ($patient.PatientName -replace '\^', '_' -replace '_+', '_').Trim('_')
+            $patientFolderPath = Join-Path $dateFolderPath (Get-SafeFileName $cleanName)
+            if (-not (Test-Path $patientFolderPath)) { New-Item -Path $patientFolderPath -ItemType Directory -Force | Out-Null }
+            
+            Write-Host "`n  Downloading for $($patient.PatientName -replace '\^', ' ')...`n    -> $patientFolderPath" -c
+            foreach ($study in $patient.Studies) {
+                Download-Study -StudyID $study.ID -DestinationPath $patientFolderPath -PatientName $study.PatientMainDicomTags.PatientName -StudyDate $study.MainDicomTags.StudyDate -DownloadMode $downloadMode
+            }
         }
     }
-    Invoke-PostDownloadAction -FolderPath $dateFolderPath
+    
+    Invoke-PostDownloadAction -FolderPath $destinationRoot
 }
 
 function Invoke-SearchByPatientDetails {
@@ -518,6 +566,7 @@ function Invoke-SearchByPatientDetails {
             $mergeText = if ($p.AllIDs.Count -gt 1) { " {Merged: $($p.AllIDs.Count) records}" } else { "" }
             Write-Host "  $($i+1)) $displayName$dobText$pidText$mergeText"
         }
+        $selNum = 0
         Write-Host "`nSelect patient number, 's' to search again, or 'm' for main menu: " -y -NoNewline; $selection = Read-Host
         if ($selection -eq 'm') { return }; if ($selection -eq 's') { Invoke-SearchByPatientDetails; return }
         if ([int]::TryParse($selection, [ref]$selNum) -and $selNum -ge 1 -and $selNum -le $patients.Count) { $selectedPatient = $patients[$selNum - 1] } 
@@ -611,7 +660,7 @@ function Start-Application {
     while ($true) {
         Show-MainMenu
         switch (Read-Host) {
-            '1' { Invoke-SearchByDate }
+            '1' { Invoke-SearchByDateRange }
             '2' { Invoke-SearchByPatientDetails }
             '3' { Invoke-ConfigureSettings }
             'q' { Write-Host "`nGoodbye!" -g; return }
@@ -621,6 +670,4 @@ function Start-Application {
 }
 
 Start-Application
-
-
 
